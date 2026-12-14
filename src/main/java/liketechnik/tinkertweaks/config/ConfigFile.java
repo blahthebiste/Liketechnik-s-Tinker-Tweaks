@@ -14,6 +14,7 @@ import slimeknights.mantle.configurate.objectmapping.Setting;
 import slimeknights.mantle.configurate.objectmapping.serialize.ConfigSerializable;
 import slimeknights.tconstruct.library.TinkerRegistry;
 import slimeknights.tconstruct.library.tools.ToolCore;
+import slimeknights.tconstruct.library.modifiers.IModifier;
 import slimeknights.tconstruct.library.modifiers.TinkerGuiException;
 import slimeknights.tconstruct.library.utils.TagUtil;
 import slimeknights.tconstruct.library.utils.Tags;
@@ -116,10 +117,19 @@ public class ConfigFile extends AbstractConfigFile {
   @Override
   public void insertDefaults() {
     clearNeedsSaving();
-    // fill in defaults for missing entries
+    // remove duplicates that older versions added on every load
+    Set<String> uniqueModifiers = new LinkedHashSet<>(modifier.modifiers);
+    if (uniqueModifiers.size() != modifier.modifiers.size()) {
+      modifier.modifiers.clear();
+      modifier.modifiers.addAll(uniqueModifiers);
+      setNeedsSaving();
+    }
+    // fill in defaults for missing entries (only if not already present, avoids duplicates on every load)
     TinkerRegistry.getAllModifiers().stream()
             .filter(mod -> Arrays.stream(defaultModifiers).anyMatch(it -> it.equals(mod.getIdentifier())))
-            .forEach(mod -> modifier.modifiers.add(mod.getIdentifier()));
+            .map(IModifier::getIdentifier)
+            .filter(id -> !modifier.modifiers.contains(id))
+            .forEach(modifier.modifiers::add);
     // Fill in modifier messages:
 	// messages.levelTitles.putAll(defaultLevelTitles);
 	// Fill in levelup messages:
@@ -127,36 +137,38 @@ public class ConfigFile extends AbstractConfigFile {
     // Fill in modifier messages:
 	// messages.modifierMessages.putAll(defaultModifierMessages);
 	
-    TinkerRegistry.getTools().stream()
-                  .filter(tool -> !toolxp.baseXpForTool.containsKey(tool))
-                  .forEach(tool -> {
-                    toolxp.baseXpForTool.put(tool, getDefaultXp(tool));
-                    
-                    List<String> modifiers = new ArrayList<>();
-  
-                    Arrays.stream(allModifiers)
-                            .filter(mod -> TinkerRegistry.getModifier(mod) != null)
-                            .filter(mod -> {
-                              try {
-                                ItemStack toolInstance = new ItemStack(tool, 1);
-                                NBTTagCompound tag = TagUtil.getToolTag(toolInstance);
-                                tag.setInteger(Tags.FREE_MODIFIERS, 100);
-                                TagUtil.setToolTag(toolInstance, tag);
-                                System.out.print(mod);
-                                return TinkerRegistry.getModifier(mod).canApply(toolInstance, toolInstance);
-                              } catch (TinkerGuiException e) {
-                                  e.printStackTrace();
-                                  return false;
-                              }
-                            })
-                            .forEach(modifiers::add);
-                    
-                    modifier.modifiersForTool.put(tool, modifiers);
-                    
-                    setNeedsSaving();
-                  });
-    
-    
+    for (ToolCore tool : TinkerRegistry.getTools()) {
+      boolean changed = false;
+      if (!toolxp.baseXpForTool.containsKey(tool)) {
+        toolxp.baseXpForTool.put(tool, getDefaultXp(tool));
+        changed = true;
+      }
+      if (!modifier.modifiersForTool.containsKey(tool)) {
+        List<String> modifiers = new ArrayList<>();
+        for (String mod : allModifiers) {
+          IModifier modifierObj = TinkerRegistry.getModifier(mod);
+          if (modifierObj == null) {
+            continue;
+          }
+          try {
+            ItemStack toolInstance = new ItemStack(tool, 1);
+            NBTTagCompound tag = TagUtil.getToolTag(toolInstance);
+            tag.setInteger(Tags.FREE_MODIFIERS, 100);
+            TagUtil.setToolTag(toolInstance, tag);
+            if (modifierObj.canApply(toolInstance, toolInstance)) {
+              modifiers.add(mod);
+            }
+          } catch (TinkerGuiException e) {
+            // modifier cannot be applied to this tool
+          }
+        }
+        modifier.modifiersForTool.put(tool, modifiers);
+        changed = true;
+      }
+      if (changed) {
+        setNeedsSaving();
+      }
+    }
   }
 
   private int getDefaultXp(Item item) {

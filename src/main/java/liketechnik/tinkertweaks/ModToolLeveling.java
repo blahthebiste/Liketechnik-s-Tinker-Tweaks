@@ -39,6 +39,10 @@ import java.util.*;
 public class ModToolLeveling extends ProjectileModifierTrait {
     private static String traitID = "tinkertweaks";
 
+    // Captures the actual damage dealt by a projectile between the ammo's melee afterHit and the projectile afterHit.
+    private static final ThreadLocal<Entity> lastHitTarget = new ThreadLocal<>();
+    private static final ThreadLocal<Float> lastHitDamage = new ThreadLocal<>();
+
     public ModToolLeveling() {
         super(traitID, 0xffffff);
 
@@ -69,20 +73,57 @@ public class ModToolLeveling extends ProjectileModifierTrait {
         int modifiers = toolTag.getInteger(Tags.FREE_MODIFIERS) + data.bonusModifiers;
         toolTag.setInteger(Tags.FREE_MODIFIERS, Math.max(0, modifiers));
         TagUtil.setToolTag(rootCompound, toolTag);
+
+        // apply bonus stats on top of the original stats, keeping modifier/trait effects intact
+        if (Config.addBonusStatsOnLevelup() && data.level > 0) {
+            applyBonusStats(rootCompound, data.level);
+        }
+    }
+
+    private static void applyBonusStats(NBTTagCompound rootCompound, int level) {
+        Map<String, Float> statsMap = Config.statBonusValues();
+        ToolNBT original = TagUtil.getOriginalToolStats(rootCompound);
+        ToolNBT stats = TagUtil.getToolStats(rootCompound);
+
+        float durabilityMultiplier = (float) Math.pow(statsMap.get("durabilityMultiplier"), level);
+        stats.durability += Math.round(original.durability * (durabilityMultiplier - 1f));
+
+        float attackSpeedMultiplier = (float) Math.pow(statsMap.get("attackSpeedMultiplier"), level);
+        stats.attackSpeedMultiplier += original.attackSpeedMultiplier * (attackSpeedMultiplier - 1f);
+
+        stats.speed += statsMap.get("miningSpeedBonus") * level;
+        stats.attack += statsMap.get("damageBonus") * level;
+
+        NBTTagCompound statsCompound = stats.get();
+
+        // Bows and crossbows store draw speed (DRAWSPEED) and projectile speed/range (RANGE) separately
+        ProjectileLauncherNBT originalLauncher = new ProjectileLauncherNBT(TagUtil.getTagSafe(rootCompound, Tags.TOOL_DATA_ORIG));
+        if (originalLauncher.drawSpeed > 0f || originalLauncher.range > 0f) {
+            statsCompound.setFloat(Tags.DRAWSPEED,
+                statsCompound.getFloat(Tags.DRAWSPEED) + statsMap.get("drawSpeedBonus") * level);
+            statsCompound.setFloat(Tags.RANGE,
+                statsCompound.getFloat(Tags.RANGE) + statsMap.get("projectileSpeedBonus") * level);
+        }
+
+        TagUtil.setToolTag(rootCompound, statsCompound);
     }
 
     /* Actions that award XP */
 
     @Override
     public void afterBlockBreak(ItemStack tool, World world, IBlockState state, BlockPos pos, EntityLivingBase player, boolean wasEffective) {
-        if (wasEffective && player instanceof EntityPlayer) {
+        if (!world.isRemote && wasEffective && player instanceof EntityPlayer) {
             addXp(tool, 1, (EntityPlayer) player);
         }
     }
 
     @Override
     public void afterHit(ItemStack tool, EntityLivingBase player, EntityLivingBase target, float damageDealt, boolean wasCritical, boolean wasHit) {
+        lastHitTarget.remove();
+        lastHitDamage.remove();
         if (!target.getEntityWorld().isRemote && wasHit && player instanceof EntityPlayer) {
+            lastHitTarget.set(target);
+            lastHitDamage.set(damageDealt);
             // if we killed it the event for distributing xp was already fired and we just do it manually here
             EntityPlayer entityPlayer = (EntityPlayer) player;
             if (!target.isEntityAlive()) {
@@ -103,19 +144,23 @@ public class ModToolLeveling extends ProjectileModifierTrait {
 
     @SubscribeEvent
     public void onMattock(TinkerToolEvent.OnMattockHoe event) {
-        addXp(event.itemStack, 1, event.player);
+        if (event.player != null && !event.world.isRemote) {
+            addXp(event.itemStack, 1, event.player);
+        }
     }
 
     @SubscribeEvent
     public void onScythe(TinkerToolEvent.OnScytheHarvest event) {
-        if (!event.isCanceled()) {
+        if (event.player != null && !event.world.isRemote && !event.isCanceled()) {
             addXp(event.itemStack, 1, event.player);
         }
     }
 
     @SubscribeEvent
     public void onPath(TinkerToolEvent.OnShovelMakePath event) {
-        addXp(event.itemStack, 1, event.player);
+        if (event.player != null && !event.world.isRemote) {
+            addXp(event.itemStack, 1, event.player);
+        }
     }
 
     @SubscribeEvent(priority = EventPriority.LOWEST, receiveCanceled = true)
@@ -132,6 +177,9 @@ public class ModToolLeveling extends ProjectileModifierTrait {
             return;
         }
         EntityPlayer player = (EntityPlayer) event.getEntity();
+        if (player.world.isRemote) {
+            return;
+        }
         // needs to be blocking with a battlesign
         if (!player.isActiveItemStackBlocking() || player.getActiveItemStack().getItem() != TinkerMeleeWeapons.battleSign) {
             return;
@@ -151,14 +199,20 @@ public class ModToolLeveling extends ProjectileModifierTrait {
     public void addXp(ItemStack tool, int amount, EntityPlayer player) {
         NBTTagList tagList = TagUtil.getModifiersTagList(tool);
         int index = TinkerUtil.getIndexInCompoundList(tagList, identifier);
+        if (index < 0) {
+            // tool does not have the leveling modifier (e.g. crafted before the mod was installed)
+            return;
+        }
         NBTTagCompound modifierTag = tagList.getCompoundTagAt(index);
         IModifier modifier = null;
         ToolLevelNBT data = getLevelData(modifierTag);
-        // Special case for max(int) damage, prevent overflow by not granting any XP
-        if (amount + data.xp < 0) {
-            amount = 0;
+        // clamp xp to avoid integer overflow when large amounts are granted
+        if (amount > 0) {
+            long newXp = (long) data.xp + amount;
+            data.xp = newXp > Integer.MAX_VALUE ? Integer.MAX_VALUE : (int) newXp;
+        } else if (amount < 0 && data.xp + amount >= 0) {
+            data.xp += amount;
         }
-        data.xp += amount;
 
         // is max level?
         if (!Config.canLevelUp(data.level)) {
@@ -173,85 +227,100 @@ public class ModToolLeveling extends ProjectileModifierTrait {
             data.xp = 0; // Do not carry over extra XP; max 1 levelup per instance of XP gain
             data.level++;
             leveledUp = true;
-            List<IModifier> modifiers = Config.getModifiers(tool.getItem());
-            int modifierIndex;
-            boolean applied = false;
-            if (Config.addRandomModifierOnLevelup()) {
-                //System.out.println("Doing random modifier on levelup");
-                do {
-                    if (Config.addModifierSlotOnLevelup()) {
-                        modifierIndex = random.nextInt(modifiers.size());
-                    } else {
-                        modifierIndex = random.nextInt(modifiers.size() + 1);
-                    }
 
-                    if (modifierIndex == modifiers.size() || Config.addModifierSlotOnLevelup()) {
-                        data.bonusModifiers++;
-                    }
-                    if (modifierIndex != modifiers.size() || Config.addModifierSlotOnLevelup()) {
-                        modifier = modifiers.get(modifierIndex);
-
-                        int freeModifiers = ToolHelper.getFreeModifiers(tool);
-
-                        try {
-                            if (modifier.canApply(tool, tool)) {
-                                modifier.apply(tool);
-                                applied = true;
-                            } else {
-                                modifiers.remove(modifierIndex);
-                                continue;
-                            }
-                        } catch (TinkerGuiException e) {
-                            modifiers.remove(modifierIndex);
-                            continue;
-                        }
-
-                        data.bonusModifiers += freeModifiers - ToolHelper.getFreeModifiers(tool);
-                    }
-                } while (!applied && !modifiers.isEmpty());
-            } else if (Config.addModifierSlotOnLevelup()) {
-                // All we need to do for extra free modifier:
+            // deterministic bonus slot: exactly one per levelup
+            if (Config.addModifierSlotOnLevelup()) {
                 data.bonusModifiers++;
+            }
+
+            if (Config.addRandomModifierOnLevelup()) {
+                modifier = applyRandomModifier(tool, data);
             }
         }
         data.write(modifierTag);
-        //tagList.set(index, modifierTag);
         TagUtil.setModifiersTagList(tool, tagList);
         if (leveledUp) {
             this.apply(tool);
-            //System.out.println("Tool nbt after apply:"+TagUtil.getTagSafe(tool));
             try {
-                //System.out.println("Tool nbt before rebuild:"+TagUtil.getTagSafe(tool));
                 NBTTagCompound rootTag = TagUtil.getTagSafe(tool);
                 ToolBuilder.rebuildTool(rootTag, (TinkersItem) tool.getItem());
-                if (Config.addBonusStatsOnLevelup()) {
-                    // All we need to do for stat growth:
-                    tool = updateStats(tool, data.bonusModifiers);
-                }
                 tool.setTagCompound(rootTag);
-                //System.out.println("Final tool nbt:"+TagUtil.getTagSafe(tool));
             } catch (TinkerGuiException e) {
                 // this should never happen
                 e.printStackTrace();
             }
             if (!player.world.isRemote) {
-                // for some reason the proxy is messed up. cba to fix now
                 LiketechniksTinkerTweaks.proxy.playLevelupDing(player);
                 LiketechniksTinkerTweaks.proxy.sendLevelUpMessage(data.level, tool, player);
                 // add extra message for the modifier
                 if (modifier != null) LiketechniksTinkerTweaks.proxy.sendModifierMessage(modifier, tool, player);
-                // TODO: send stats up message
                 if (Config.addBonusStatsOnLevelup())
                     LiketechniksTinkerTweaks.proxy.sendStatsUpMessage(data.level, tool, player);
             }
         }
     }
 
-    public int getXpForLevelup(int level, ItemStack tool) {
-        if (level <= 1) {
-            return Config.getBaseXpForTool(tool.getItem());
+    private IModifier applyRandomModifier(ItemStack tool, ToolLevelNBT data) {
+        List<IModifier> candidates = new ArrayList<>(Config.getModifiers(tool.getItem()));
+        while (!candidates.isEmpty()) {
+            int modifierIndex = random.nextInt(candidates.size());
+            IModifier modifier = candidates.remove(modifierIndex);
+            if (modifier == null) {
+                continue;
+            }
+
+            int freeModifiers = ToolHelper.getFreeModifiers(tool);
+            try {
+                if (!modifier.canApply(tool, tool)) {
+                    continue;
+                }
+                applyModifierLevel(modifier, tool);
+            } catch (TinkerGuiException e) {
+                continue;
+            }
+
+            // randomly granted modifiers are free: refund any slots the application consumed
+            data.bonusModifiers += freeModifiers - ToolHelper.getFreeModifiers(tool);
+            return modifier;
         }
-        return (int) ((float) getXpForLevelup(level - 1, tool) * Config.getLevelMultiplier());
+        return null;
+    }
+
+    private void applyModifierLevel(IModifier modifier, ItemStack tool) {
+        modifier.apply(tool);
+        // Count-based modifiers (MultiAspect, e.g. Luck/Fortune, Haste, Sharpness) only add one count per apply.
+        // Keep applying until the current level is full so a random grant yields a whole level.
+        int guard = 10000;
+        while (guard-- > 0) {
+            ModifierNBT.IntegerNBT modifierData = ModifierNBT.readInteger(
+                TinkerUtil.getModifierTag(tool, modifier.getIdentifier()));
+            if (modifierData.max <= 0 || modifierData.current >= modifierData.max) {
+                break;
+            }
+            try {
+                if (!modifier.canApply(tool, tool)) {
+                    break;
+                }
+            } catch (TinkerGuiException e) {
+                break;
+            }
+            modifier.apply(tool);
+        }
+    }
+
+    public int getXpForLevelup(int level, ItemStack tool) {
+        double threshold = Config.getBaseXpForTool(tool.getItem());
+        double multiplier = Config.getLevelMultiplier();
+        if (multiplier <= 0) {
+            multiplier = 1;
+        }
+        for (int i = 1; i < level; i++) {
+            threshold *= multiplier;
+            if (threshold >= Integer.MAX_VALUE) {
+                return Integer.MAX_VALUE;
+            }
+        }
+        return Math.max(1, (int) threshold);
     }
 
     private ToolLevelNBT getLevelData(ItemStack itemStack) {
@@ -264,54 +333,43 @@ public class ModToolLeveling extends ProjectileModifierTrait {
 
     @Override
     public void afterHit(EntityProjectileBase projectile, World world, ItemStack ammoStack, EntityLivingBase attacker, Entity target, double impactSpeed) {
-        if (impactSpeed > 0.4f && attacker instanceof EntityPlayer) {
-            ItemStack launcher = projectile.tinkerProjectile.getLaunchingStack();
-            if (launcher.getItem() instanceof BowCore) {
+        Entity hitTarget = lastHitTarget.get();
+        Float hitDamage = lastHitDamage.get();
+        lastHitTarget.remove();
+        lastHitDamage.remove();
+
+        if (world == null || world.isRemote || !(attacker instanceof EntityPlayer)) {
+            return;
+        }
+        ItemStack launcher = projectile.tinkerProjectile.getLaunchingStack();
+        if (launcher.isEmpty() || !(launcher.getItem() instanceof BowCore)) {
+            return;
+        }
+        EntityPlayer player = (EntityPlayer) attacker;
+
+        if (hitDamage == null || hitTarget != target) {
+            // fallback to the old draw-time based xp if the damage data is unavailable
+            if (impactSpeed > 0.4f) {
                 double drawTime = ((BowCore) launcher.getItem()).getDrawTime();
                 double drawSpeed = ProjectileLauncherNBT.from(launcher).drawSpeed;
                 double drawTimeInSeconds = 1d / (20d * drawSpeed / drawTime);
                 // we award 5 xp per 1s draw time
-                int xp = MathHelper.ceil((5d * drawTimeInSeconds));
-                this.addXp(launcher, xp, (EntityPlayer) attacker);
+                int xp = MathHelper.ceil(5d * drawTimeInSeconds);
+                this.addXp(launcher, xp, player);
             }
+            return;
         }
-    }
 
-    // Stolen from https://github.com/Mrthomas20121-Mods/Tinkers-Leveling/blob/38a771651a953702d82fce1c07f42ad38d425f76/src/main/java/mrthomas20121/tinkers_leveling/util/ToolLevelData.java#L10
-    // Main difference is this is always applied right at the end after levelup, and this is not tracked in the base stats or in a modifer.
-    // Need to reapply bonus modifiers after rebuilding the tool...
-    public static ItemStack updateStats(ItemStack tool, int bonusModifiers) {
-        // First get the level of the tool
-        NBTTagList tagList = TagUtil.getModifiersTagList(tool);
-        int index = TinkerUtil.getIndexInCompoundList(tagList, "tinkertweaks");
-        NBTTagCompound modifierTag = tagList.getCompoundTagAt(index);
-        IModifier modifier = null;
-        ToolLevelNBT data = getLevelData(modifierTag);
-        int level = data.level;
-        // Get the stats map
-        Map<String, Float> statsMap = Config.statBonusValues();
-        ToolNBT toolNBT = TagUtil.getOriginalToolStats(tool);
-        // Apply stat bonuses based on current level
-        toolNBT.attackSpeedMultiplier *= Math.pow(statsMap.get("attackSpeedMultiplier"), level);
-        toolNBT.durability *= Math.pow(statsMap.get("durabilityMultiplier"), level);
-        toolNBT.speed += (statsMap.get("miningSpeedBonus") * level);
-        toolNBT.attack += (statsMap.get("damageBonus") * level);
-        // Need to reapply bonus modifiers after rebuilding the tool...
-        toolNBT.modifiers = bonusModifiers;
-        // Boost bow stats if the tool is bow or crossbow TODO:
-        TagUtil.setToolTag(tool, toolNBT.get());
-        return tool;
-    }
-
-    // Overload for when the number of modifiers does not change
-    public static ItemStack updateStats(ItemStack tool) {
-
-        NBTTagList tagList = TagUtil.getModifiersTagList(tool);
-        int index = TinkerUtil.getIndexInCompoundList(tagList, traitID);
-        NBTTagCompound modifierTag = tagList.getCompoundTagAt(index);
-        ToolLevelNBT data = getLevelData(modifierTag);
-
-        int numModifiers = data.bonusModifiers;
-        return updateStats(tool, numModifiers);
+        float damageDealt = hitDamage;
+        if (target instanceof EntityLivingBase) {
+            EntityLivingBase living = (EntityLivingBase) target;
+            if (!living.isEntityAlive()) {
+                this.addXp(launcher, Math.round(damageDealt), player);
+            } else if (living.hasCapability(CapabilityDamageXp.CAPABILITY, null)) {
+                living.getCapability(CapabilityDamageXp.CAPABILITY, null).addDamageFromTool(damageDealt, launcher, player);
+            }
+        } else if (damageDealt > 0) {
+            this.addXp(launcher, Math.round(damageDealt), player);
+        }
     }
 }

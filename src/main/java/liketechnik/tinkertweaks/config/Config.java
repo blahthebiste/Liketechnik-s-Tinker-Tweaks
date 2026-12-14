@@ -39,13 +39,22 @@ public class Config extends AbstractConfig {
   }
 
   public static boolean canLevelUp(int currentLevel) {
-    return INSTANCE.configFile.general.maximumLevels < 0 || INSTANCE.configFile.general.maximumLevels >= currentLevel;
+    return INSTANCE.configFile.general.maximumLevels < 0 || INSTANCE.configFile.general.maximumLevels > currentLevel;
   }
   
   public static List<IModifier> getModifiers(Item item) {
     ConfigFile.Modifier modifier = INSTANCE.configFile.modifier;
     List<IModifier> modifiers = new ArrayList<>();
-    modifier.modifiersForTool.getOrDefault(item, modifier.modifiers).stream().forEach(mod -> modifiers.add(TinkerRegistry.getModifier(mod)));
+    List<String> configured = modifier.modifiersForTool.getOrDefault(item, modifier.modifiers);
+    if (configured == null) {
+      return modifiers;
+    }
+    for (String id : configured) {
+      IModifier mod = TinkerRegistry.getModifier(id);
+      if (mod != null) {
+        modifiers.add(mod);
+      }
+    }
     return modifiers;
   }
 
