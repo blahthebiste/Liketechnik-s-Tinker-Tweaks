@@ -55,6 +55,7 @@ public class DamageXpHandler implements IDamageXp, ICapabilitySerializable<NBTTa
   @Override
   public void distributeXpToTools(EntityLivingBase deadEntity) {
     playerToDamageMap.forEach((uuid, itemStackFloatMap) -> distributeXpForPlayer(deadEntity.getEntityWorld(), uuid, itemStackFloatMap));
+    playerToDamageMap.clear();
   }
 
   private void distributeXpForPlayer(World world, UUID playerUuid, Map<ItemStack, Float> damageMap) {
